@@ -1,0 +1,50 @@
+{
+  "name": "qq-farm-bot",
+  "private": true,
+  "version": "2.16.0",
+  "description": "",
+  "license": "ISC",
+  "author": "",
+  "type": "commonjs",
+  "main": "client.js",
+  "scripts": {
+    "start": "node client.js",
+    "dev": "node client.js",
+    "inspect:activity-har": "node scripts/inspect-activity-har.js",
+    "inspect:protocol": "node scripts/inspect-protocol-capture.js",
+    "extract:plant-phases": "node scripts/extract-plant-phase-images.js",
+    "audit:seed-catalog": "node scripts/inspect-seed-catalog.js",
+    "fetch:official-icons": "node scripts/fetch-official-icons.js",
+    "inspect:tsdk": "node scripts/inspect-tsdk-update.js",
+    "capture:start": "node capture-server.js",
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "axios": "1.20.0",
+    "express": "^4.21.0",
+    "long": "^5.3.2",
+    "multer": "^2.2.0",
+    "node-fetch": "^2.7.0",
+    "node-forge": "^1.4.0",
+    "nodemailer": "^8.0.7",
+    "protobufjs": "8.6.6",
+    "pushoo": "0.1.11",
+    "qrcode": "^1.5.4",
+    "socket.io": "^4.8.3",
+    "winston": "^3.18.3",
+    "winston-daily-rotate-file": "^5.0.0",
+    "ws": "^8.19.0"
+  },
+  "devDependencies": {
+    "@antfu/eslint-config": "^7.4.3",
+    "@types/node": "^24.10.1",
+    "eslint": "^9.39.1"
+  },
+  "overrides": {
+    "pushoo": {
+      "axios": "0.34.0"
+    }
+  }
+}

@@ -1,0 +1,531 @@
+const {
+  DeliveryConfigError, isHttpReminder, prepareDelivery,
+} = require("../services/offline-delivery");
+const { collectAccountStrategy } = require("../services/account-strategy-service");
+const { getAccountStrategyAuto } = require("../services/account-strategy-auto");
+
+function requireAccountAccess(req, res, { getAccountIdFromRequest, canAccessAccount }) {
+  const accountId = getAccountIdFromRequest(req);
+  if (!accountId) {
+    res.status(400).json({ ok: false, error: "Missing x-account-id" });
+    return null;
+  }
+  if (!canAccessAccount(req, accountId)) {
+    res.status(403).json({ ok: false, error: "无权访问此账号" });
+    return null;
+  }
+  return accountId;
+}
+
+function displayReminder(config) {
+  if (!config) return null;
+  try { return prepareDelivery(config); } catch { return config; }
+}
+
+function ownsReminderAccount(store, username, id) {
+  return !!(username && id && store.getAccounts?.().accounts?.some(
+    account => String(account.id) === id && account.username === username,
+  ));
+}
+
+function reminderInput(req, res, deps) {
+  const { store, getAccountIdFromRequest, canAccessAccount } = deps;
+  const username = req.currentUser?.username;
+  if (!username) {
+    res.status(401).json({ ok: false, error: "未登录" });
+    return null;
+  }
+  const body = req.body && typeof req.body === "object" ? req.body : {};
+  const scope = body.scope ?? "user";
+  if (!["account", "user", "inherit"].includes(scope)) {
+    res.status(400).json({ ok: false, error: "下线提醒范围无效" });
+    return null;
+  }
+  const accountId = String(getAccountIdFromRequest(req) || "");
+  if (body.accountId != null && String(body.accountId) !== accountId) {
+    res.status(409).json({ ok: false, error: "已切换账号，请重新选择提醒范围" });
+    return null;
+  }
+  if (scope !== "user" && (!accountId || !canAccessAccount(req, accountId)
+    || !ownsReminderAccount(store, username, accountId))) {
+    res.status(403).json({ ok: false, error: "只能配置本人游戏账号的提醒" });
+    return null;
+  }
+  if (scope === "inherit") return { scope, accountId, username };
+  const saved = displayReminder(scope === "user"
+    ? store.getOfflineReminder?.(username) : store.getAccountOfflineReminder(username, accountId));
+  const config = { ...saved, ...body };
+  // A previous channel or destination must not supply credentials to a new URL.
+  if (saved && (saved.channel !== config.channel || saved.endpoint !== config.endpoint)) {
+    for (const key of ["token", "endpoint", "goCqHttpTarget", "goCqHttpBotQq"]) {
+      if (!Object.hasOwn(body, key)) config[key] = "";
+    }
+  }
+  if (scope === "account") config.offlineDeleteSec = 0;
+  if (body.offlineDeleteSec !== undefined && scope === "user" &&
+      (!Number.isSafeInteger(Number(body.offlineDeleteSec)) || Number(body.offlineDeleteSec) < 0)) {
+    res.status(400).json({ ok: false, error: "离线删除秒数须为非负整数" });
+    return null;
+  }
+  try {
+    return { username, scope, accountId, config: prepareDelivery(config) };
+  } catch (error) {
+    if (!(error instanceof DeliveryConfigError)) throw error;
+    res.status(400).json({ ok: false, error: error.message });
+    return null;
+  }
+}
+
+async function sendOfflineReminderTest(config) {
+  const { sendPushooMessage, sendSmtpEmail } = require("../services/push");
+  const channel = String(config.channel || "smtp").trim().toLowerCase();
+  if (channel === "smtp") {
+    const smtpHost = String(config.smtpHost || "").trim();
+    const smtpPort = Number(config.smtpPort) || 465;
+    const smtpUser = String(config.smtpUser || "").trim();
+    const smtpPass = String(config.smtpPass || "").trim();
+    const senderName = String(config.senderName || "").trim();
+    const recipientEmail = String(config.recipientEmail || "").trim();
+    if (!smtpHost) return { error: "SMTP服务器地址不能为空" };
+    if (!smtpUser) return { error: "邮箱账号不能为空" };
+    if (!smtpPass) return { error: "授权码不能为空" };
+    if (!recipientEmail) return { error: "收件人邮箱不能为空" };
+
+    return sendSmtpEmail({
+      smtpHost,
+      smtpPort,
+      smtpUser,
+      smtpPass,
+      senderName,
+      recipientEmail,
+      subject: "下线提醒（测试）",
+      content: "这是一封测试邮件，收到它代表你配置邮箱成功了！--For Dot.",
+    });
+  }
+
+  const endpoint = String(config.endpoint || "").trim();
+  const token = String(config.token || "").trim();
+  const titleBase = String(config.title || "账号下线提醒").trim();
+  const msgBase = String(config.msg || "账号下线").trim();
+  if (!channel) return { error: "推送渠道不能为空" };
+  if (!isHttpReminder(channel) && !token) {
+    return { error: "推送 token 不能为空" };
+  }
+
+  const ts = new Date().toISOString().replace("T", " ").slice(0, 19);
+  return sendPushooMessage({
+    goCqHttpBotQq: config.goCqHttpBotQq,
+    goCqHttpTarget: config.goCqHttpTarget,
+    webhookTokenMode: config.webhookTokenMode,
+    channel,
+    endpoint,
+    token,
+    title: `${titleBase}（测试）`,
+    content: `${msgBase}\n\n这是一条下线提醒测试消息。\n时间: ${ts}`,
+  });
+}
+
+function buildSettingsPayload(store, accountId, currentUser) {
+  const accountConfig = accountId && typeof store.getConfigSnapshot === "function"
+    ? store.getConfigSnapshot(accountId)
+    : {};
+  const offlineReminderDefault = {
+    smtpHost: "",
+    smtpPort: 465,
+    smtpUser: "",
+    smtpPass: "",
+    senderName: "",
+    recipientEmail: "",
+    emailContent: "",
+  };
+
+  const reminderOwner = ownsReminderAccount(store, currentUser?.username, String(accountId || ""));
+  return {
+    requestPolicy: accountConfig.requestPolicy,
+    intervals: accountId ? store.getIntervals(accountId) : {},
+    plantingStrategy: accountId ? store.getPlantingStrategy(accountId) : null,
+    preferredSeedId: accountId ? store.getPreferredSeed(accountId) : null,
+    prioritize2x2Crops:
+      accountId && typeof store.getPrioritize2x2Crops === "function"
+        ? store.getPrioritize2x2Crops(accountId)
+        : true,
+    friendQuietHours: accountId ? store.getFriendQuietHours(accountId) : null,
+    kickoutRelogin: accountId ? store.getKickoutRelogin(accountId) : null,
+    automation: accountId ? store.getAutomation(accountId) : {},
+    autoCodeRefresh:
+      accountId && typeof store.getAutoCodeRefresh === "function"
+        ? store.getAutoCodeRefresh(accountId)
+        : { enabled: false, intervalMinutes: 60 },
+    stealDelaySeconds:
+      accountId && typeof store.getStealDelaySeconds === "function"
+        ? store.getStealDelaySeconds(accountId)
+        : 0,
+    plantOrderRandom:
+      accountId && typeof store.getPlantOrderRandom === "function"
+        ? store.getPlantOrderRandom(accountId)
+        : false,
+    plantDelaySeconds:
+      accountId && typeof store.getPlantDelaySeconds === "function"
+        ? store.getPlantDelaySeconds(accountId)
+        : 0,
+    fertilizerBuyOrganicCount:
+      accountId && typeof store.getFertilizerBuyOrganicCount === "function"
+        ? store.getFertilizerBuyOrganicCount(accountId)
+        : 0,
+    fertilizerBuyOrganicThresholdHours:
+      accountId &&
+      typeof store.getFertilizerBuyOrganicThresholdHours === "function"
+        ? store.getFertilizerBuyOrganicThresholdHours(accountId)
+        : 10,
+    fertilizerBuyNormalCount:
+      accountId && typeof store.getFertilizerBuyNormalCount === "function"
+        ? store.getFertilizerBuyNormalCount(accountId)
+        : 0,
+    fertilizerBuyNormalThresholdHours:
+      accountId && typeof store.getFertilizerBuyNormalThresholdHours === "function"
+        ? store.getFertilizerBuyNormalThresholdHours(accountId)
+        : 10,
+    fertilizerBuyCheckIntervalMinutes:
+      accountId &&
+      typeof store.getFertilizerBuyCheckIntervalMinutes === "function"
+        ? store.getFertilizerBuyCheckIntervalMinutes(accountId)
+        : 30,
+    friendBadTarget: accountConfig.friendBadTarget ?? '',
+    goldenBugKeepCount: Number(accountConfig.goldenBugKeepCount) || 0,
+    goldenBugRoundLimit: Number(accountConfig.goldenBugRoundLimit) || 24,
+    autoAcceptFriendMinLevel:
+      accountId && typeof store.getAutoAcceptFriendMinLevel === "function"
+        ? store.getAutoAcceptFriendMinLevel(accountId)
+        : 0,
+    bagSeedLandRule: accountId && typeof store.getBagSeedLandRule === "function"
+      ? store.getBagSeedLandRule(accountId)
+      : { enabled: false, landTypes: ["blue"], fillEmpty: false },
+    bagSeedPriority:
+      accountId && typeof store.getBagSeedPriority === "function"
+        ? store.getBagSeedPriority(accountId)
+        : [],
+    bagSeedKnownIds: Array.isArray(accountConfig.bagSeedKnownIds)
+      ? accountConfig.bagSeedKnownIds
+      : [],
+    bagSeedSkip:
+      accountId && typeof store.getBagSeedSkip === "function"
+        ? store.getBagSeedSkip(accountId)
+        : [],
+    shopWhenBagSeedsSkipped: accountConfig.shopWhenBagSeedsSkipped === true,
+    bagSeedFallbackStrategy:
+      accountId && typeof store.getBagSeedFallbackStrategy === "function"
+        ? store.getBagSeedFallbackStrategy(accountId)
+        : "level",
+    ui: store.getUI(),
+    offlineReminder:
+      store.getOfflineReminder && currentUser
+        ? displayReminder(store.getOfflineReminder(currentUser.username))
+        : offlineReminderDefault,
+    offlineAccountId: reminderOwner ? String(accountId) : "",
+    offlineAccountReminder: reminderOwner && store.getAccountOfflineReminder
+      ? displayReminder(store.getAccountOfflineReminder(currentUser.username, accountId)) : null,
+  };
+}
+
+function registerAdminSettingsRoutes({
+  app,
+  provider,
+  store,
+  logger,
+  getAccountIdFromRequest,
+  canAccessAccount,
+  requireDangerConfirmation,
+}) {
+  function strategyAutoService() {
+    return getAccountStrategyAuto({ provider, store, log: (tag, message, meta) => logger?.[tag === '错误' ? 'error' : 'info']?.(message, meta) });
+  }
+
+  app.get("/api/strategy/evaluate", async (req, res) => {
+    const accountId = requireAccountAccess(req, res, { getAccountIdFromRequest, canAccessAccount });
+    if (!accountId) return;
+    try {
+      const { evaluation } = await collectAccountStrategy({ provider, store, accountId });
+      res.json({ ok: true, data: evaluation });
+    } catch (error) {
+      res.status(500).json({ ok: false, error: error.message });
+    }
+  });
+
+  app.post("/api/strategy/apply", async (req, res) => {
+    const accountId = requireAccountAccess(req, res, { getAccountIdFromRequest, canAccessAccount });
+    if (!accountId) return;
+    if ((req.body || {}).confirm !== true) {
+      return res.status(400).json({ ok: false, error: '应用策略评估结果会修改自动化配置，必须确认后才能执行' });
+    }
+    try {
+      const result = await strategyAutoService().applyManual(accountId);
+      res.status(result.ok ? 200 : 409).json({ ...result, data: result.evaluation });
+    } catch (error) {
+      res.status(500).json({ ok: false, error: error.message });
+    }
+  });
+
+  app.get("/api/strategy/settings", async (req, res) => {
+    const accountId = requireAccountAccess(req, res, { getAccountIdFromRequest, canAccessAccount });
+    if (!accountId) return;
+    try {
+      res.json({ ok: true, data: strategyAutoService().getSettings(accountId) });
+    } catch (error) {
+      res.status(500).json({ ok: false, error: error.message });
+    }
+  });
+
+  app.post("/api/strategy/auto", async (req, res) => {
+    const accountId = requireAccountAccess(req, res, { getAccountIdFromRequest, canAccessAccount });
+    if (!accountId) return;
+    const body = req.body || {};
+    if (typeof body.enabled !== 'boolean') return res.status(400).json({ ok: false, error: 'enabled 必须为布尔值' });
+    if (body.confirm !== true) return res.status(400).json({ ok: false, error: '开启/关闭登录自动策略需要二次确认 confirm:true' });
+    try {
+      res.json({ ok: true, data: strategyAutoService().setAutoApply(accountId, body.enabled) });
+    } catch (error) {
+      res.status(500).json({ ok: false, error: error.message });
+    }
+  });
+
+  app.post("/api/strategy/rollback", async (req, res) => {
+    const accountId = requireAccountAccess(req, res, { getAccountIdFromRequest, canAccessAccount });
+    if (!accountId) return;
+    const body = req.body || {};
+    if (body.confirm !== true) return res.status(400).json({ ok: false, error: '回滚策略会修改自动化配置，必须确认后才能执行' });
+    try {
+      const result = await strategyAutoService().rollback(accountId, body.auditId ? String(body.auditId) : undefined);
+      res.status(result.ok ? 200 : 409).json({ ...result, data: result.evaluation });
+    } catch (error) {
+      if (error.code === 'STRATEGY_ROLLBACK_CONFLICT') {
+        return res.status(409).json({ ok: false, error: error.message, conflicts: error.conflicts || [] });
+      }
+      res.status(500).json({ ok: false, error: error.message });
+    }
+  });
+
+  app.get("/api/settings/default-plan", (req, res) => {
+    try {
+      const currentUser = req.currentUser;
+      if (!currentUser) {
+        return res.status(401).json({ ok: false, error: "未登录" });
+      }
+      const data = store.getUserDefaultAccountPlan(currentUser.username);
+      res.json({ ok: true, data });
+    } catch (error) {
+      res.status(500).json({ ok: false, error: error.message });
+    }
+  });
+
+  app.put("/api/settings/default-plan", (req, res) => {
+    try {
+      const currentUser = req.currentUser;
+      if (!currentUser) {
+        return res.status(401).json({ ok: false, error: "未登录" });
+      }
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const data = store.setUserDefaultAccountPlan(
+        currentUser.username,
+        body.config || {},
+        { enabled: body.enabled !== false },
+      );
+      res.json({ ok: true, data });
+    } catch (error) {
+      res.status(error.code === 'REQUEST_POLICY_INVALID' ? 400 : 500).json({ ok: false, error: error.message });
+    }
+  });
+
+  app.post("/api/settings/default-plan/import", (req, res) => {
+    const accountId = requireAccountAccess(req, res, {
+      getAccountIdFromRequest,
+      canAccessAccount,
+    });
+    if (!accountId) return;
+
+    try {
+      const currentUser = req.currentUser;
+      const currentPlan = store.getUserDefaultAccountPlan(currentUser.username);
+      const config = store.getConfigSnapshot(accountId);
+      const data = store.setUserDefaultAccountPlan(
+        currentUser.username,
+        config,
+        { enabled: currentPlan.enabled !== false },
+      );
+      res.json({ ok: true, data });
+    } catch (error) {
+      res.status(500).json({ ok: false, error: error.message });
+    }
+  });
+
+  app.post("/api/settings/default-plan/apply", async (req, res) => {
+    const accountId = requireAccountAccess(req, res, {
+      getAccountIdFromRequest,
+      canAccessAccount,
+    });
+    if (!accountId) return;
+
+    try {
+      const currentUser = req.currentUser;
+      const data = store.applyUserDefaultAccountPlan(
+        currentUser.username,
+        accountId,
+      );
+      if (provider && typeof provider.saveSettings === "function") {
+        await provider.saveSettings(accountId, data);
+      } else if (provider && typeof provider.broadcastConfig === "function") {
+        provider.broadcastConfig(accountId);
+      }
+      res.json({ ok: true, data });
+    } catch (error) {
+      const status = error.message === "尚未保存默认方案" ? 400 : 500;
+      res.status(status).json({ ok: false, error: error.message });
+    }
+  });
+
+  app.post("/api/settings/default-plan/reset", (req, res) => {
+    try {
+      const currentUser = req.currentUser;
+      if (!currentUser) {
+        return res.status(401).json({ ok: false, error: "未登录" });
+      }
+      const currentPlan = store.getUserDefaultAccountPlan(currentUser.username);
+      const config = store.getDefaultAccountConfig();
+      delete config.kickoutRelogin;
+      const data = store.setUserDefaultAccountPlan(
+        currentUser.username,
+        config,
+        { enabled: currentPlan.enabled !== false },
+      );
+      res.json({ ok: true, data });
+    } catch (error) {
+      res.status(500).json({ ok: false, error: error.message });
+    }
+  });
+
+  app.post("/api/settings/save", async (req, res) => {
+    const accountId = requireAccountAccess(req, res, {
+      getAccountIdFromRequest,
+      canAccessAccount,
+    });
+    if (!accountId) return;
+
+    try {
+      const data = await provider.saveSettings(accountId, req.body || {});
+      res.json({ ok: true, data: data || {} });
+    } catch (error) {
+      res.status(error.code === 'REQUEST_POLICY_INVALID' ? 400 : 500).json({ ok: false, error: error.message });
+    }
+  });
+
+  app.post("/api/settings/theme", async (req, res) => {
+    try {
+      const theme = String((req.body || {}).theme || "");
+      const data = await provider.setUITheme(theme);
+      res.json({ ok: true, data: data || {} });
+    } catch (error) {
+      res.status(500).json({ ok: false, error: error.message });
+    }
+  });
+
+  app.post("/api/settings/auto-code-refresh", async (req, res) => {
+    const accountId = requireAccountAccess(req, res, {
+      getAccountIdFromRequest,
+      canAccessAccount,
+    });
+    if (!accountId) return;
+
+    try {
+      const data = await provider.saveAutoCodeRefresh(accountId, req.body || {});
+      res.json({ ok: true, data: data || {} });
+    } catch (error) {
+      res.status(500).json({ ok: false, error: error.message });
+    }
+  });
+
+  app.post("/api/settings/auto-code-refresh/run", async (req, res) => {
+    const accountId = requireAccountAccess(req, res, {
+      getAccountIdFromRequest,
+      canAccessAccount,
+    });
+    if (!accountId) return;
+
+    try {
+      const data = await provider.refreshAccountCode(accountId);
+      res.json({ ok: true, data: data || {} });
+    } catch (error) {
+      res.status(500).json({ ok: false, error: error.message });
+    }
+  });
+
+  app.post("/api/settings/offline-reminder", async (req, res) => {
+    try {
+      const input = reminderInput(req, res, { store, getAccountIdFromRequest, canAccessAccount });
+      if (!input) return;
+      const { username, scope, accountId, config } = input;
+      if (scope !== "user") {
+        const data = store.setAccountOfflineReminder(scope === "inherit" ? null : config, username, accountId);
+        return res.json({ ok: true, data });
+      }
+      const deleting = Number(config.offlineDeleteSec || 0) > 0;
+      if (deleting && !requireDangerConfirmation(req, res, "ENABLE_OFFLINE_DELETE")) return;
+      const data = store.setOfflineReminder(config, username);
+      if (deleting) {
+        logger.warn("更新下线提醒离线删除设置", {
+          user: username, offlineDeleteSec: Number(config.offlineDeleteSec),
+          channel: data.channel, confirmation: "ENABLE_OFFLINE_DELETE",
+        });
+      }
+      res.json({ ok: true, data });
+    } catch {
+      res.status(500).json({ ok: false, error: "下线提醒设置保存失败" });
+    }
+  });
+
+  app.post("/api/settings/offline-reminder/test", async (req, res) => {
+    try {
+      const input = reminderInput(req, res, { store, getAccountIdFromRequest, canAccessAccount });
+      if (!input) return;
+      const result = await sendOfflineReminderTest(input.config || store.getOfflineReminder(input.username));
+      if (result?.error) return res.status(400).json({ ok: false, error: result.error });
+      if (!result?.ok) {
+        const detail = isHttpReminder(input.config?.channel) && result?.msg;
+        return res.status(400).json({ ok: false, error: detail || "发送失败，请检查渠道和凭据" });
+      }
+      res.json({ ok: true, message: "发送成功" });
+    } catch {
+      res.status(500).json({ ok: false, error: "测试发送失败，请检查渠道和凭据" });
+    }
+  });
+
+  app.get("/api/settings", async (req, res) => {
+    try {
+      const accountId = getAccountIdFromRequest(req);
+      const currentUser = req.currentUser;
+      if (accountId && !canAccessAccount(req, accountId)) {
+        return res.status(403).json({ ok: false, error: "无权访问此账号" });
+      }
+      res.json({
+        ok: true,
+        data: buildSettingsPayload(store, accountId, currentUser),
+      });
+    } catch (error) {
+      res.status(500).json({ ok: false, error: error.message });
+    }
+  });
+
+  app.get("/api/settings/default", (req, res) => {
+    try {
+      const data = store.getDefaultAccountConfig
+        ? store.getDefaultAccountConfig()
+        : null;
+      if (!data) {
+        return res.status(500).json({ ok: false, error: "无法获取默认配置" });
+      }
+      res.json({ ok: true, data });
+    } catch (error) {
+      res.status(500).json({ ok: false, error: error.message });
+    }
+  });
+}
+
+module.exports = { registerAdminSettingsRoutes };

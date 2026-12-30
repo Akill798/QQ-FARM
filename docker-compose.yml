@@ -1,0 +1,40 @@
+services:
+  qq-farm-bot:
+    build:
+      context: .
+      dockerfile: core/Dockerfile
+    container_name: qq-farm-bot
+    restart: unless-stopped
+
+    ports:
+      - "3007:3007"               # 管理面板
+
+    volumes:
+      - ../data:/app/core/data
+
+    environment:
+      TZ: Asia/Shanghai
+      NODE_ENV: production
+      ADMIN_PORT: "3007"
+      FARM_DATA_DIR: /app/core/data
+      CAPTURE_ADVERTISE_IPS: "${CAPTURE_ADVERTISE_IPS:-auto}"
+      # 管理员首次初始化（可选）：默认空值，未设置时正常启动，已有管理员数据不受影响
+      FARM_ADMIN_USERNAME: "${FARM_ADMIN_USERNAME:-}"
+      FARM_ADMIN_PASSWORD: "${FARM_ADMIN_PASSWORD:-}"
+      # Optional independent QQ authorization gateway; disabled by default.
+      FARM_QQ_AUTH_ENABLED: "${FARM_QQ_AUTH_ENABLED:-0}"
+      FARM_QQ_AUTH_ENDPOINT: "${FARM_QQ_AUTH_ENDPOINT:-}"
+      FARM_QQ_AUTH_SIGNATURE: "${FARM_QQ_AUTH_SIGNATURE:-}"
+
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:3007/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
