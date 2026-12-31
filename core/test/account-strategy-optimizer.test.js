@@ -116,6 +116,33 @@ test('low token window is warned without inventing an unverified order cap chang
     assert.equal(result.warnings.some(text => text.includes('token_window=2')), true);
 });
 
+test('dynamic staff plan overrides stale manual staff targets and uses runtime evidence', () => {
+    const input = baseline();
+    input.restaurant.level = 39;
+    input.restaurant.staffCount = 6;
+    input.restaurant.policy.staffCookTarget = 4;
+    input.restaurant.policy.staffWaiterTarget = 5;
+    input.restaurant.staffPlan = { cookTarget: 3, waiterTarget: 5 };
+    input.restaurant.staffAuto = { lastResult: { reason: 'no-candidate' } };
+    input.restaurant.orderBatchCap = 3;
+    input.restaurant.recent = { n: 60, generated: 549, accepted: 539, rejected: 10, errors: 0 };
+    const result = evaluateAccountStrategy(input);
+    assert.equal(result.changes.some(row => row.key === 'staffCookTarget'), false);
+    assert.equal(result.changes.some(row => row.key === 'maxOrdersPerRun'), false);
+    assert.equal(result.scenes.restaurant.targetTotal, 8);
+    assert.equal(result.warnings.some(text => text.includes('动态目标 3 厨 5 服')), true);
+    assert.equal(result.warnings.some(text => text.includes('最近一轮无候选')), true);
+    assert.equal(result.warnings.some(text => text.includes('自适应订单上限已降到 3')), true);
+});
+
+test('recent capacity rejection rate is surfaced as a warning', () => {
+    const input = baseline();
+    input.restaurant.recent = { n: 60, generated: 100, accepted: 90, rejected: 10, errors: 0 };
+    const result = evaluateAccountStrategy(input);
+    assert.equal(result.warnings.some(text => text.includes('拒绝 10') && text.includes('10.0%')), true);
+    assert.equal(result.changes.some(row => row.key === 'maxOrdersPerRun'), false);
+});
+
 test('autoResearch is auto-enabled after the TrialRecipe prerequisite is ready', () => {
     const input = baseline();
     input.restaurant.policy.autoResearch = false;

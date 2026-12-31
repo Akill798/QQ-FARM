@@ -27,6 +27,7 @@ const RANCH_BOOLEAN_FLAGS = Object.freeze([
 const RESTAURANT_BOOLEAN_FLAGS = Object.freeze([
     'enabled', 'cleanTrash', 'checkoutDue', 'autoOrders', 'autoRestock',
     'autoReplace', 'autoResearch', 'autoLayout', 'autoHire', 'autoStaffOptimize', 'autoStudy',
+    'autoRestaurantTasks',
 ]);
 // ResearchRecipe requires a successful TrialRecipe attempt first (live error
 // 1054208). The reveal -> trial -> research flow is implemented and live
@@ -159,6 +160,14 @@ function evaluateAccountStrategy(input = {}) {
     const restaurantLevel = Number(input.restaurant?.level) || 0;
     const staffCount = Number(input.restaurant?.staffCount);
     const flow = input.restaurant?.flowControl || {};
+    const staffPlan = input.restaurant?.staffPlan || null;
+    const staffAuto = input.restaurant?.staffAuto || null;
+    const recent = input.restaurant?.recent || null;
+    const orderBatchCap = Number(input.restaurant?.orderBatchCap) || 0;
+    const dynamicStaff = restaurantPolicy.autoStaffOptimize === true && staffPlan
+        && Number.isFinite(Number(staffPlan.cookTarget)) && Number.isFinite(Number(staffPlan.waiterTarget));
+    const dynamicTargetTotal = dynamicStaff
+        ? Number(staffPlan.cookTarget) + Number(staffPlan.waiterTarget) : null;
     if (restaurantAvailable) {
         if (!AUTO_RESEARCH_READY) {
             warnings.push('自动研究暂不自动开启：需先完成 TrialRecipe 试配流（当前 ResearchRecipe 会返回 1054208）');
@@ -166,29 +175,33 @@ function evaluateAccountStrategy(input = {}) {
         boolChanges(changes, 'restaurant', 'policy', restaurantPolicy, RESTAURANT_BOOLEAN_FLAGS,
             '已验证的餐厅收益/保护开关；关闭会减少订单、补菜、研究、布局、补员工或偷学收益');
         if (restaurantLevel >= 35) {
-            const currentCook = Number(restaurantPolicy.staffCookTarget) || 0;
-            const currentWaiter = Number(restaurantPolicy.staffWaiterTarget) || 0;
-            const nextCook = Math.max(currentCook, RESTAURANT_STAFF_TARGETS.cook);
-            const nextWaiter = Math.max(currentWaiter, RESTAURANT_STAFF_TARGETS.waiter);
-            const staffDeficit = currentCook < RESTAURANT_STAFF_TARGETS.cook
-                || currentWaiter < RESTAURANT_STAFF_TARGETS.waiter;
-            if (staffDeficit && nextCook + nextWaiter <= 9) {
-                if (currentCook < RESTAURANT_STAFF_TARGETS.cook) {
-                    addChange(changes, {
-                        scene: 'restaurant', kind: 'policy', key: 'staffCookTarget',
-                        from: restaurantPolicy.staffCookTarget, to: RESTAURANT_STAFF_TARGETS.cook,
-                        reason: 'Lv35 实测 4 厨 2 服（6 人）时预测 603 单/小时、连续周期 0 容量拒绝；补齐厨师目标',
-                    });
+            if (!dynamicStaff) {
+                const currentCook = Number(restaurantPolicy.staffCookTarget) || 0;
+                const currentWaiter = Number(restaurantPolicy.staffWaiterTarget) || 0;
+                const nextCook = Math.max(currentCook, RESTAURANT_STAFF_TARGETS.cook);
+                const nextWaiter = Math.max(currentWaiter, RESTAURANT_STAFF_TARGETS.waiter);
+                const staffDeficit = currentCook < RESTAURANT_STAFF_TARGETS.cook
+                    || currentWaiter < RESTAURANT_STAFF_TARGETS.waiter;
+                if (staffDeficit && nextCook + nextWaiter <= 9) {
+                    if (currentCook < RESTAURANT_STAFF_TARGETS.cook) {
+                        addChange(changes, {
+                            scene: 'restaurant', kind: 'policy', key: 'staffCookTarget',
+                            from: restaurantPolicy.staffCookTarget, to: RESTAURANT_STAFF_TARGETS.cook,
+                            reason: 'Lv35 实测 4 厨 2 服（6 人）时预测 603 单/小时、连续周期 0 容量拒绝；补齐厨师目标',
+                        });
+                    }
+                    if (currentWaiter < RESTAURANT_STAFF_TARGETS.waiter) {
+                        addChange(changes, {
+                            scene: 'restaurant', kind: 'policy', key: 'staffWaiterTarget',
+                            from: restaurantPolicy.staffWaiterTarget, to: RESTAURANT_STAFF_TARGETS.waiter,
+                            reason: 'Lv35 实测 4 厨 2 服（6 人）时预测 603 单/小时、连续周期 0 容量拒绝；补齐服务员目标',
+                        });
+                    }
+                } else if (staffDeficit) {
+                    warnings.push(`餐厅员工目标 ${currentCook} 厨 ${currentWaiter} 服补齐到 4 厨 2 服后会超过 9 人上限；不生成会失败的策略补丁，请人工调整目标`);
                 }
-                if (currentWaiter < RESTAURANT_STAFF_TARGETS.waiter) {
-                    addChange(changes, {
-                        scene: 'restaurant', kind: 'policy', key: 'staffWaiterTarget',
-                        from: restaurantPolicy.staffWaiterTarget, to: RESTAURANT_STAFF_TARGETS.waiter,
-                        reason: 'Lv35 实测 4 厨 2 服（6 人）时预测 603 单/小时、连续周期 0 容量拒绝；补齐服务员目标',
-                    });
-                }
-            } else if (staffDeficit) {
-                warnings.push(`餐厅员工目标 ${currentCook} 厨 ${currentWaiter} 服补齐到 4 厨 2 服后会超过 9 人上限；不生成会失败的策略补丁，请人工调整目标`);
+            } else if (dynamicTargetTotal > 9) {
+                warnings.push(`动态员工目标 ${staffPlan.cookTarget} 厨 ${staffPlan.waiterTarget} 服合计 ${dynamicTargetTotal} 人，超过 9 人上限；不生成会失败的策略补丁`);
             }
             if (Number(restaurantPolicy.maxOrdersPerRun || 0) > RESTAURANT_MAX_ORDERS) {
                 addChange(changes, {
@@ -196,6 +209,17 @@ function evaluateAccountStrategy(input = {}) {
                     from: restaurantPolicy.maxOrdersPerRun, to: RESTAURANT_MAX_ORDERS,
                     reason: 'Lv35 实测每轮 6 单会使 token_window 连续下降；回退到稳定的 5 单/轮',
                 });
+            }
+            if (recent && Number(recent.generated) > 0) {
+                const recentGenerated = Number(recent.generated) || 0;
+                const recentRejected = Number(recent.rejected) || 0;
+                const rate = recentRejected / recentGenerated;
+                if (rate >= 0.05) {
+                    warnings.push(`最近 ${recent.n || 60} 分钟订单生成 ${recentGenerated}、拒绝 ${recentRejected}（${(rate * 100).toFixed(1)}%）；若为容量拒绝，应降低 maxOrdersPerRun 或补齐员工`);
+                }
+            }
+            if (orderBatchCap > 0 && Number(restaurantPolicy.maxOrdersPerRun) > orderBatchCap) {
+                warnings.push(`餐厅自适应订单上限已降到 ${orderBatchCap}，低于策略 maxOrdersPerRun=${restaurantPolicy.maxOrdersPerRun}；调度会按自适应上限执行，不要人为提高`);
             }
         }
         if (Number(restaurantPolicy.pollIntervalMs || 0) > RESTAURANT_POLL_MS) {
@@ -215,10 +239,19 @@ function evaluateAccountStrategy(input = {}) {
     } else {
         warnings.push('餐厅策略数据不可用，未评价餐厅参数');
     }
-    const targetTotal = Number(restaurantPolicy.staffCookTarget || 0) + Number(restaurantPolicy.staffWaiterTarget || 0);
+    const targetTotal = dynamicStaff
+        ? dynamicTargetTotal
+        : Number(restaurantPolicy.staffCookTarget || 0) + Number(restaurantPolicy.staffWaiterTarget || 0);
     if (Number.isFinite(staffCount) && targetTotal > 0) {
-        if (staffCount < targetTotal) warnings.push(`餐厅当前员工 ${staffCount} 人，低于自动补员工目标 ${targetTotal} 人；autoHire 会按候选处理`);
-        else if (staffCount > targetTotal) warnings.push(`餐厅当前员工 ${staffCount} 人，高于目标 ${targetTotal} 人；多出员工可能增加工资，本模式不自动辞退`);
+        const targetSource = dynamicStaff
+            ? `动态目标 ${staffPlan.cookTarget} 厨 ${staffPlan.waiterTarget} 服`
+            : `目标 ${targetTotal} 人`;
+        if (staffCount < targetTotal) {
+            const candidateNote = staffAuto?.lastResult?.reason === 'no-candidate' ? '，最近一轮无候选' : '';
+            warnings.push(`餐厅当前员工 ${staffCount} 人，低于${targetSource}（${targetTotal} 人）；autoHire 会按候选处理${candidateNote}`);
+        } else if (staffCount > targetTotal) {
+            warnings.push(`餐厅当前员工 ${staffCount} 人，高于${targetSource}（${targetTotal} 人）；多出员工可能增加工资，本模式不自动辞退`);
+        }
     }
     if (flow.token_window != null && Number(flow.token_window) < 3) {
         warnings.push(`最近订单流 token_window=${flow.token_window}（低于 3）；当前周期仍无拒绝，但如果出现非容量拒绝，应降低 maxOrdersPerRun`);
@@ -235,6 +268,10 @@ function evaluateAccountStrategy(input = {}) {
         level: restaurantLevel,
         staffCount: Number.isFinite(staffCount) ? staffCount : null,
         targetTotal,
+        staffPlan: staffPlan || null,
+        staffAuto: staffAuto || null,
+        orderBatchCap: orderBatchCap || null,
+        recent: recent || null,
         forecast: input.restaurant?.forecast || null,
         studyAuto: study || null,
         flowControl: flow || null,

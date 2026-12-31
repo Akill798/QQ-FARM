@@ -70,7 +70,11 @@ async function collectAccountStrategy({ provider, store, accountId }) {
         } else errors.push('牧场自动化策略返回为空');
     } catch (error) { errors.push(`牧场策略读取失败：${error.message}`); }
 
-    const restaurant = { available: false, policy: null, level: 0, staffCount: null, flowControl: null, studyAuto: null, forecast: null };
+    const restaurant = {
+        available: false, policy: null, level: 0, staffCount: null, flowControl: null,
+        studyAuto: null, forecast: null, staffPlan: null, staffAuto: null,
+        orderBatchCap: 0, recent: null,
+    };
     try {
         const meta = await provider.getRestaurantAutomation(accountId);
         if (meta?.policy && typeof meta.policy === 'object') {
@@ -78,17 +82,32 @@ async function collectAccountStrategy({ provider, store, accountId }) {
             restaurant.policy = meta.policy;
             restaurant.flowControl = meta.flowControl || null;
             restaurant.studyAuto = meta.studyAuto || null;
+            restaurant.staffPlan = meta.staffPlan || null;
+            restaurant.staffAuto = meta.staffAuto || null;
+            restaurant.orderBatchCap = Number(meta.orderBatchCap) || 0;
             restaurant.forecast = meta.dashboard?.forecast || null;
             restaurant.level = Number(meta.dashboard?.level?.level) || 0;
         } else errors.push('餐厅自动化策略返回为空');
     } catch (error) { errors.push(`餐厅策略读取失败：${error.message}`); }
     try {
-        const result = await provider.getRestaurantMetrics(accountId, 3);
+        const result = await provider.getRestaurantMetrics(accountId, 60);
         const metrics = result?.data || result;
         const history = Array.isArray(metrics?.history) ? metrics.history : [];
         const latest = history.length ? history[history.length - 1] : null;
+        const recentHistory = history.slice(-60);
+        const total = key => recentHistory.reduce((sum, row) => sum + (Number(row?.[key]) || 0), 0);
         if (latest && latest.staff !== undefined) restaurant.staffCount = Number(latest.staff);
         if (!restaurant.level && metrics?.dashboard?.level?.level) restaurant.level = Number(metrics.dashboard.level.level);
+        restaurant.recent = {
+            n: recentHistory.length,
+            generated: total('generatedOrders'),
+            accepted: total('acceptedOrders'),
+            rejected: total('rejectedOrders'),
+            errors: total('errors'),
+            staff: latest && latest.staff !== undefined ? Number(latest.staff) : null,
+            forecast: latest && latest.forecastOrders !== undefined ? Number(latest.forecastOrders) : null,
+            at: latest?.at || null,
+        };
     } catch (error) { errors.push(`餐厅监测读取失败：${error.message}`); }
 
     const evaluation = evaluateAccountStrategy({

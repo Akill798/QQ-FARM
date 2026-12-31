@@ -59,6 +59,10 @@
 
 - `/api/restaurant/automation` 返回 `staffPlan`、`staffAuto`、`layoutAuto`、`studyAuto`、`taskAuto` 和策略。
 - `/api/strategy/evaluate` 只产生建议，`autoApply` 默认 false；手动应用有 confirm 和审计。
+- 策略评估会读取最近 60 分钟运行数据（生成/接受/拒绝/错误、员工数、预测订单）、动态 `staffPlan`、`staffAuto` 和 `orderBatchCap`：
+  - `autoStaffOptimize=true` 时使用动态员工目标，不再用旧的 4 厨 2 服静态目标误报；
+  - 显示自适应订单上限低于策略上限、候选不足和近期容量拒绝率等 warning；
+  - `autoRestaurantTasks` 已加入已验证策略字段，可被评估与安全补丁白名单识别。
 - UI 新增/完善餐厅概览、只读详情（菜谱/员工/学习/任务/布局/家具/仓库/档次）和自动控制开关。
 
 ## 3. 本地文件与模块
